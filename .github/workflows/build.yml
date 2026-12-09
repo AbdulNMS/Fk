@@ -10,7 +10,7 @@ jobs:
           java-version: "21"
           distribution: temurin
       - run: |
-          unzip -q "$(ls -t Canta*.zip | head -1)"
+          unzip -qo "$(ls -t Canta*.zip | head -1)"
           cd Canta-4.1.0
           chmod +x gradlew
           ./gradlew :androidApp:assembleDebug --no-daemon
