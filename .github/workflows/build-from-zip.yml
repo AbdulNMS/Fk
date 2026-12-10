@@ -18,6 +18,20 @@ jobs:
           g=$(find work -name gradlew -print -quit)
           echo "ROOT=$(dirname "$g")" >> "$GITHUB_ENV"
 
+      - name: Fix 1 - restore retrofile
+        run: |
+          cd "$ROOT"
+          grep -q 'retrofile' materialfiles/build.gradle || \
+            sed -i "s|^\(\s*implementation 'me.zhanghai.android.libselinux:library:2.1.1'\)|\1\n    implementation 'me.zhanghai.android.retrofile:library:1.2.0'|" materialfiles/build.gradle
+          grep -n retrofile materialfiles/build.gradle
+
+      - name: Fix 2 - duplicate Shizuku classes
+        run: |
+          cd "$ROOT"
+          grep -q 'exclude(group = "dev.rikka.shizuku")' androidApp/build.gradle.kts || \
+            printf '\nconfigurations.configureEach { exclude(group = "dev.rikka.shizuku") }\n' >> androidApp/build.gradle.kts
+          tail -n 3 androidApp/build.gradle.kts
+
       - uses: actions/setup-java@v4
         with:
           java-version: "21"
