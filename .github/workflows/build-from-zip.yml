@@ -1,0 +1,80 @@
+name: Build from zip
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          zip=$(ls Canta-optimized*.zip | head -n1)
+          mkdir -p work
+          unzip -q "$zip" -d work
+          g=$(find work -name gradlew -print -quit)
+          echo "ROOT=$(dirname "$g")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache NDK and CMake
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/30.0.16248370
+            /usr/local/lib/android/sdk/cmake/3.22.1
+          key: android-ndk-30.0.16248370-cmake-3.22.1
+
+      - name: Install NDK and CMake
+        if: steps.ndk.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "cmake;3.22.1"
+
+      - name: Signing key (throw-away)
+        run: |
+          cd "$ROOT"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/k.jks" -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          printf 'storeFile=%s\nstorePassword=android\nkeyAlias=androiddebugkey\nkeyPassword=android\n' \
+            "$RUNNER_TEMP/k.jks" > key.properties
+
+      - name: Build release APKs
+        run: |
+          cd "$ROOT"
+          chmod +x gradlew
+          ./gradlew :androidApp:assembleRelease --stacktrace
+
+      - name: Size report
+        if: success()
+        run: |
+          cd "$ROOT"
+          mkdir -p report
+          bash tools/size/size-report.sh androidApp/build/outputs/apk/release > report/size-report.md
+          cat report/size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canta-apk-release
+          path: ${{ env.ROOT }}/androidApp/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Canta-release-reports
+          path: |
+            ${{ env.ROOT }}/report/
+            ${{ env.ROOT }}/androidApp/build/outputs/mapping/release/
+          if-no-files-found: ignore
