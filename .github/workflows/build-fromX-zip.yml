@@ -1,0 +1,83 @@
+# For a repository that holds the project as an uploaded zip: put this file at
+# .github/workflows/build-canta-from-zip.yml. Uploading a new Canta*.zip (or "Run workflow")
+# builds the release APK.
+name: Build Canta from zip
+
+on:
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: CPU types (arm64-v8a covers Xiaomi Pad 7 and recent phones)
+        default: arm64-v8a
+  push:
+    paths: ['**.zip']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-canta-zip-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # to find the newest zip
+
+      - name: Unzip the newest Canta*.zip
+        run: |
+          zip=$(git -c core.quotepath=off log --format= --name-only --diff-filter=AMR -- 'Canta*.zip' |
+            while IFS= read -r f; do if [ -f "$f" ]; then echo "$f"; break; fi; done)
+          [ -n "$zip" ] || { echo "::error::No Canta*.zip in the repository"; exit 1; }
+          echo "Building $zip"
+          mkdir unzip-tmp && unzip -q "$zip" -d unzip-tmp
+          settings=$(find unzip-tmp -maxdepth 3 -name settings.gradle.kts -print -quit)
+          [ -n "$settings" ] || { echo "::error::$zip has no settings.gradle.kts"; exit 1; }
+          mv "$(dirname "$settings")" canta-src
+          chmod +x canta-src/gradlew
+
+      - uses: ./canta-src/.github/actions/setup-android
+
+      # Without your own keystore, the same debug key is reused so updates install in place.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: canta-debug-keystore-v1
+
+      - name: Build the release APK
+        working-directory: canta-src
+        run: |
+          set -o pipefail
+          ./gradlew :androidApp:assembleRelease -Pcanta.abis="$ABIS" --stacktrace 2>&1 |
+            tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Show the errors on the run page
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          {
+            echo '### Build errors'
+            echo '```'
+            grep -E -A3 '^e: |error:|error\[|What went wrong|Execution failed' build.log | head -100
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canta-apk
+          path: canta-src/androidApp/build/outputs/apk/release/*.apk
+          if-no-files-found: error
