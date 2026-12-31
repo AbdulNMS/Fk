@@ -45,11 +45,34 @@ jobs:
 
       - uses: ./canta-src/.github/actions/setup-android
 
-      # Without your own keystore, the same debug key is reused so updates install in place.
-      - uses: actions/cache@v4
+      # Signing: with the KEYSTORE_* secrets the APK always carries your own key. Without them Gradle
+      # signs with a debug key kept in the Actions cache, which GitHub can drop: then an APK no
+      # longer installs over the previous one.
+      - uses: actions/cache/restore@v4
+        id: debug-key
         with:
           path: ~/.android/debug.keystore
           key: canta-debug-keystore-v1
+
+      - name: Prepare the signing key
+        working-directory: canta-src
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_FILE_BASE64 }}
+          KS_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_KEY_PASS: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ]; then
+            echo "::warning::No KEYSTORE_* secrets: signing with the cached debug key."
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/release.jks"
+            echo "storePassword=$KS_PASS"
+            echo "keyAlias=$KS_ALIAS"
+            echo "keyPassword=$KS_KEY_PASS"
+          } > key.properties
 
       - name: Build the release APK
         working-directory: canta-src
@@ -58,14 +81,47 @@ jobs:
           ./gradlew :androidApp:assembleRelease -Pcanta.abis="$ABIS" --stacktrace 2>&1 |
             tee "$GITHUB_WORKSPACE/build.log"
 
+      # Saved right after the build, so a failing test further down can't lose the key.
+      - uses: actions/cache/save@v4
+        if: steps.debug-key.outputs.cache-hit != 'true'
+        with:
+          path: ~/.android/debug.keystore
+          key: canta-debug-keystore-v1
+
+      # The same fingerprint on two runs means the second APK installs over the first.
+      - name: Signing certificate
+        working-directory: canta-src
+        run: |
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          for apk in androidApp/build/outputs/apk/release/*.apk; do
+            "$apksigner" verify --print-certs "$apk" | grep -E 'certificate (DN|SHA-256)' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canta-apk
+          path: canta-src/androidApp/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: APK size report
+        working-directory: canta-src
+        run: bash tools/size/size-report.sh androidApp/build/outputs/apk/release | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # After the APK is uploaded: a failing test still fails the run, but the APK stays downloadable.
+      - name: Unit tests
+        working-directory: canta-src
+        run: |
+          set -o pipefail
+          ./gradlew :packages:desktopTest :composeApp:desktopTest :shizuku-embedded:testDebugUnitTest \
+            -Pcanta.abis="$ABIS" --continue --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/test.log"
+
       - name: Show the errors on the run page
         if: failure()
         run: |
-          [ -f build.log ] || exit 0
           {
-            echo '### Build errors'
+            echo '### Errors'
             echo '```'
-            grep -E -A3 '^e: |error:|error\[|What went wrong|Execution failed' build.log | head -100
+            cat build.log test.log 2>/dev/null | grep -E -A3 '^e: |error:|error\[|FAILED|What went wrong|Execution failed' | head -100
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -73,11 +129,7 @@ jobs:
         if: failure()
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            test.log
           if-no-files-found: ignore
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Canta-apk
-          path: canta-src/androidApp/build/outputs/apk/release/*.apk
-          if-no-files-found: error
